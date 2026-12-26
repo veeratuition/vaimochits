@@ -104,7 +104,7 @@ router.post('/admin/chits/:chitId/status', authenticate, requireAdmin, asyncRout
 }));
 
 router.post('/admin/customers', authenticate, requireAdmin, asyncRoute(async (req, res) => {
-  const input = z.object({ chitId: idSchema, name: z.string().trim().min(2).max(100), fatherName: z.string().trim().min(2).max(100), phoneNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), whatsappNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), address: z.string().trim().min(5).max(500), username: usernameSchema, password: passwordSchema }).parse(req.body);
+  const input = z.object({ chitId: idSchema, name: z.string().trim().min(2).max(100), fatherName: z.string().trim().min(2).max(100), phoneNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), whatsappNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), address: z.string().trim().min(5).max(500), totalAmount: z.number().int().nonnegative().max(1000000000).optional(), chitAmount: z.number().int().nonnegative().max(1000000000).optional(), username: usernameSchema, password: passwordSchema }).parse(req.body);
   const chitRef = db().collection('chits').doc(input.chitId);
   const chitSnap = await chitRef.get();
   if (!chitSnap.exists || ['completed', 'cancelled'].includes(chitSnap.data().status)) return res.status(404).json({ error: 'Chit not found or not accepting members' });
@@ -122,8 +122,8 @@ router.post('/admin/customers', authenticate, requireAdmin, asyncRoute(async (re
       if (!currentChit.exists || ['completed', 'cancelled'].includes(currentChit.data().status)) throw Object.assign(new Error('Chit is not accepting members'), { status: 409 });
       const current = currentChit.data();
       if (Number(current.memberCount || 0) >= Number(current.memberLimit || 100000)) throw Object.assign(new Error('This chit has reached its member limit'), { status: 409 });
-      tx.create(userRef, { uid: created.uid, role: 'customer', status: 'active', name: input.name, fatherName: input.fatherName, phoneNumber: input.phoneNumber, whatsappNumber: input.whatsappNumber, address: input.address, username: input.username.toLowerCase(), chitIds: [input.chitId], createdAt: ts(), createdBy: req.auth.uid });
-      tx.create(memberRef, { uid: created.uid, memberNo: Number(current.memberCount || 0) + 1, name: input.name, username: input.username.toLowerCase(), status: 'active', joinedAt: ts() });
+      tx.create(userRef, { uid: created.uid, role: 'customer', status: 'active', name: input.name, fatherName: input.fatherName, phoneNumber: input.phoneNumber, whatsappNumber: input.whatsappNumber, address: input.address, totalAmount: input.totalAmount ?? null, chitAmount: input.chitAmount ?? null, username: input.username.toLowerCase(), chitIds: [input.chitId], createdAt: ts(), createdBy: req.auth.uid });
+      tx.create(memberRef, { uid: created.uid, memberNo: Number(current.memberCount || 0) + 1, name: input.name, totalAmount: input.totalAmount ?? null, chitAmount: input.chitAmount ?? null, username: input.username.toLowerCase(), status: 'active', joinedAt: ts() });
       tx.update(chitRef, { memberUids: admin.firestore.FieldValue.arrayUnion(created.uid), memberCount: Number(current.memberCount || 0) + 1, updatedAt: ts() });
     });
     res.status(201).json({ ok: true, customer: { uid: created.uid, name: input.name, username: input.username.toLowerCase(), chitId: input.chitId } });
@@ -164,6 +164,37 @@ router.post('/admin/chits/:chitId/auctions', authenticate, requireAdmin, asyncRo
     tx.create(ref, { ...input, status: 'scheduled', highestDiscount: 0, highestBidderUid: null, createdBy: req.auth.uid, createdAt: ts(), updatedAt: ts() });
   });
   res.status(201).json({ ok: true, auctionId: ref.id });
+}));
+
+
+router.post('/admin/chits/:chitId/manual-auction', authenticate, requireAdmin, asyncRoute(async (req, res) => {
+  const input = z.object({
+    winnerName: z.string().trim().min(2).max(120),
+    auctionAmount: z.number().int().min(0).max(1000000000),
+    netAmount: z.number().int().min(0).max(1000000000),
+    seatNumber: z.number().int().min(1).max(40)
+  }).parse(req.body);
+  const chitRef = db().collection('chits').doc(idSchema.parse(req.params.chitId));
+  const recordRef = chitRef.collection('manualAuctions').doc();
+  const result = await db().runTransaction(async tx => {
+    const chitSnap = await tx.get(chitRef);
+    if (!chitSnap.exists) throw Object.assign(new Error('Chit not found'), { status: 404 });
+    const total = Number(chitSnap.data().amount || 0);
+    if (input.auctionAmount > total) throw Object.assign(new Error('Auction amount cannot exceed total chit amount'), { status: 400 });
+    const net = total - input.auctionAmount;
+    if (input.netAmount !== net) throw Object.assign(new Error('Net amount does not match total minus auction amount'), { status: 400 });
+    const record = { ...input, totalAmount: total, netAmount: net, createdBy: req.auth.uid, createdAt: ts() };
+    tx.create(recordRef, record);
+    tx.update(chitRef, { latestAuctionWinner: input.winnerName, latestAuctionAmount: input.auctionAmount, latestAuctionNetAmount: net, latestAuctionSeat: input.seatNumber, latestAuctionAt: ts(), updatedAt: ts() });
+    return { auctionId: recordRef.id, totalAmount: total, auctionAmount: input.auctionAmount, netAmount: net };
+  });
+  res.status(201).json({ ok: true, ...result });
+}));
+
+router.get('/admin/chits/:chitId/manual-auctions', authenticate, requireAdmin, asyncRoute(async (req, res) => {
+  const ref = db().collection('chits').doc(idSchema.parse(req.params.chitId));
+  const snap = await ref.collection('manualAuctions').orderBy('createdAt', 'desc').limit(100).get();
+  res.json({ auctions: snap.docs.map(d => ({ id: d.id, ...clean(d.data()) })) });
 }));
 
 router.get('/chits/:chitId/auctions', authenticate, asyncRoute(async (req, res) => {
@@ -651,28 +682,6 @@ router.post('/admin/chits/:chitId/members/:uid/payments', authenticate, requireA
   res.status(result.duplicate ? 200 : 201).json({ ok: true, payment: result });
 }));
 
-router.post('/admin/chits/:chitId/members/:uid/collections', authenticate, requireAdmin, asyncRoute(async(req,res)=>{
-  const chitId=idSchema.parse(req.params.chitId), uid=idSchema.parse(req.params.uid);
-  const input=z.object({amount:moneySchema,mode:z.enum(['cash','upi']),notes:z.string().trim().max(500).optional(),idempotencyKey:z.string().trim().min(8).max(120)}).parse(req.body);
-  const chitRef=db().collection('chits').doc(chitId), memberRef=chitRef.collection('members').doc(uid);
-  const userRef=db().collection('users').doc(uid), eventRef=chitRef.collection('collectionEvents').doc(input.idempotencyKey);
-  const txnRef=db().collection('transactions').doc(`${chitId}_collection_${input.idempotencyKey}`);
-  const result=await db().runTransaction(async tx=>{
-    const [chitSnap,memberSnap,userSnap,eventSnap]=await Promise.all([tx.get(chitRef),tx.get(memberRef),tx.get(userRef),tx.get(eventRef)]);
-    if(!chitSnap.exists||!memberSnap.exists) throw Object.assign(new Error('Chit member not found'),{status:404});
-    if(eventSnap.exists) return {...eventSnap.data(),duplicate:true};
-    const oldPaid=Number(memberSnap.data().collectionPaidAmount||0), newPaid=oldPaid+input.amount;
-    if(!Number.isSafeInteger(newPaid)) throw Object.assign(new Error('Collection total exceeds safe money limit'),{status:400});
-    const event={eventId:input.idempotencyKey,chitId,uid,amount:input.amount,mode:input.mode,notes:input.notes||null,memberName:userSnap.exists?(userSnap.data().name||userSnap.data().username||'Member'):'Member',recordedBy:req.auth.uid,createdAt:ts()};
-    tx.create(eventRef,event);
-    tx.set(memberRef,{collectionPaidAmount:newPaid,collectionLastMode:input.mode,collectionUpdatedAt:ts()},{merge:true});
-    tx.create(txnRef,{...event,status:'paid',provider:input.mode,currency:'INR',type:'member_collection'});
-    tx.set(chitRef.collection('auditLogs').doc(),{action:'member_collection_recorded',uid,amount:input.amount,mode:input.mode,eventId:input.idempotencyKey,actorUid:req.auth.uid,createdAt:ts()});
-    return {...event,paidTotal:newPaid,duplicate:false};
-  });
-  res.status(result.duplicate?200:201).json({ok:true,collection:result});
-}));
-
 router.post('/admin/chits/:chitId/financial-adjustments', authenticate, requireAdmin, asyncRoute(async (req,res)=>{
   const chitId=idSchema.parse(req.params.chitId);
   const input=z.object({field:z.enum(['reserveBalance','interestEarned']),amount:z.number().min(-1000000000).max(1000000000),operation:z.enum(['set','add']),reason:z.string().trim().min(3).max(500)}).parse(req.body);
@@ -697,9 +706,7 @@ router.post('/admin/chits/:chitId/reserve-entry', authenticate, requireAdmin, as
     memberCount:z.number().int().min(0).max(100000),
     amountPerMember:z.number().int().min(0).max(1000000000),
     interestAmount:z.number().int().min(0).max(1000000000),
-    reason:z.string().trim().min(3).max(500),
-    supporterName:z.string().trim().max(120).optional(),
-    memberUid:z.string().trim().max(128).nullable().optional()
+    reason:z.string().trim().min(3).max(500)
   }).parse(req.body);
   const principal=input.memberCount*input.amountPerMember;
   const total=principal+input.interestAmount;
@@ -715,8 +722,8 @@ router.post('/admin/chits/:chitId/reserve-entry', authenticate, requireAdmin, as
     const newInterest=oldInterest+input.interestAmount;
     if(!Number.isSafeInteger(newReserve)||!Number.isSafeInteger(newInterest)) throw Object.assign(new Error('Reserve balance would exceed the safe money limit'),{status:400});
     tx.update(ref,{reserveBalance:newReserve,interestEarned:newInterest,reserveMemberCount:input.memberCount,reserveAmountPerMember:input.amountPerMember,updatedAt:ts()});
-    tx.create(ledgerRef,{field:'reserveEntry',memberCount:input.memberCount,amountPerMember:input.amountPerMember,principal,interestAmount:input.interestAmount,entryTotal:total,total:newReserve,previousReserve:oldReserve,newReserve,previousInterest:oldInterest,newInterest,supporterName:input.supporterName||null,memberUid:input.memberUid||null,reason:input.reason,createdBy:req.auth.uid,createdAt:ts()});
-    tx.set(ref.collection('auditLogs').doc(),{action:'reserve_entry_saved',memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,supporterName:input.supporterName||null,memberUid:input.memberUid||null,previousReserve:oldReserve,newReserve,actorUid:req.auth.uid,createdAt:ts()});
+    tx.create(ledgerRef,{field:'reserveEntry',memberCount:input.memberCount,amountPerMember:input.amountPerMember,principal,interestAmount:input.interestAmount,entryTotal:total,total:newReserve,previousReserve:oldReserve,newReserve,previousInterest:oldInterest,newInterest,reason:input.reason,createdBy:req.auth.uid,createdAt:ts()});
+    tx.set(ref.collection('auditLogs').doc(),{action:'reserve_entry_saved',memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,previousReserve:oldReserve,newReserve,actorUid:req.auth.uid,createdAt:ts()});
   });
   const chitAfter=await ref.get();
   res.json({ok:true,memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,total:Number(chitAfter.data().reserveBalance||0)});
@@ -746,19 +753,21 @@ router.get('/admin/chits/:chitId/overview', authenticate, requireAdmin, asyncRou
     const pendingAmount = monthRows.reduce((a,x)=>a+x.balance,0);
     const paidMonths = monthRows.filter(x=>x.status==='paid').length;
     const next = monthRows.find(x=>x.status!=='paid');
-    return { uid:m.id, ...(u.exists?clean(u.data()):clean(m.data())), paidAmount:Math.max(paidAmount,Number(m.data().collectionPaidAmount||0)), collectionPaidAmount:Number(m.data().collectionPaidAmount||0), seatAmount:Number(snap.data().monthlyInstallment||snap.data().amount||0), dueTotal, pendingAmount,
+    return { uid:m.id, ...(u.exists?clean(u.data()):clean(m.data())), paidAmount, dueTotal, pendingAmount,
       paidMonths, remainingMonths:monthRows.length-paidMonths, nextDue:next?.balance || 0, memberNo:Number(m.data().memberNo || 0), mode:monthRows.filter(x=>x.mode).at(-1)?.mode || null, installmentLedger:monthRows,
       nextMonth:next?.month || null, installmentLedger:monthRows };
   }));
   const paidTransactions = transactions.docs.filter(d=>d.data().status==='paid');
   const collectedAmount = paidTransactions.reduce((a,d)=>a+Number(d.data().amount||0),0);
+  const cashCollected = paidTransactions.filter(d=>['cash'].includes(String(d.data().provider||d.data().mode||'').toLowerCase())).reduce((a,d)=>a+Number(d.data().amount||0),0);
+  const upiCollected = paidTransactions.filter(d=>['upi','phonepe'].includes(String(d.data().provider||d.data().mode||'').toLowerCase())).reduce((a,d)=>a+Number(d.data().amount||0),0);
   const pendingAmount = memberRows.reduce((a,m)=>a+m.pendingAmount,0);
   const auctionRows = auctions.docs.map(d=>({id:d.id,...clean(d.data())}));
   res.json({ chit:{id:chitId,...clean(snap.data())}, members:memberRows,
     installments:schedule.map(x=>clean(x)), auctions:auctionRows,
     summary:{memberCount:members.size,seatLimit:Number(snap.data().memberLimit||0),
       seatsAvailable:Math.max(0,Number(snap.data().memberLimit||0)-members.size),
-      collectedAmount,pendingAmount,reserveBalance:Number(snap.data().reserveBalance||0),
+      collectedAmount,cashCollected,upiCollected,pendingAmount,reserveBalance:Number(snap.data().reserveBalance||0),
       interestEarned:Number(snap.data().interestEarned||0),totalTransactions:transactions.size,
       totalAuctionCount:auctionRows.length, latestAuction:auctionRows.at(-1)||null} });
 }));
