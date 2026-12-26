@@ -123,7 +123,7 @@ router.post('/admin/customers', authenticate, requireAdmin, asyncRoute(async (re
       const current = currentChit.data();
       if (Number(current.memberCount || 0) >= Number(current.memberLimit || 100000)) throw Object.assign(new Error('This chit has reached its member limit'), { status: 409 });
       tx.create(userRef, { uid: created.uid, role: 'customer', status: 'active', name: input.name, fatherName: input.fatherName, phoneNumber: input.phoneNumber, whatsappNumber: input.whatsappNumber, address: input.address, username: input.username.toLowerCase(), chitIds: [input.chitId], createdAt: ts(), createdBy: req.auth.uid });
-      tx.create(memberRef, { uid: created.uid, name: input.name, username: input.username.toLowerCase(), status: 'active', joinedAt: ts() });
+      tx.create(memberRef, { uid: created.uid, memberNo: Number(current.memberCount || 0) + 1, name: input.name, username: input.username.toLowerCase(), status: 'active', joinedAt: ts() });
       tx.update(chitRef, { memberUids: admin.firestore.FieldValue.arrayUnion(created.uid), memberCount: Number(current.memberCount || 0) + 1, updatedAt: ts() });
     });
     res.status(201).json({ ok: true, customer: { uid: created.uid, name: input.name, username: input.username.toLowerCase(), chitId: input.chitId } });
@@ -669,6 +669,35 @@ router.post('/admin/chits/:chitId/financial-adjustments', authenticate, requireA
   res.json({ok:true,field:input.field,value:newValue,ledgerId:ledgerRef.id});
 }));
 
+router.post('/admin/chits/:chitId/reserve-entry', authenticate, requireAdmin, asyncRoute(async(req,res)=>{
+  const chitId=idSchema.parse(req.params.chitId);
+  const input=z.object({
+    memberCount:z.number().int().min(0).max(100000),
+    amountPerMember:z.number().int().min(0).max(1000000000),
+    interestAmount:z.number().int().min(0).max(1000000000),
+    reason:z.string().trim().min(3).max(500)
+  }).parse(req.body);
+  const principal=input.memberCount*input.amountPerMember;
+  const total=principal+input.interestAmount;
+  if(!Number.isSafeInteger(principal)||!Number.isSafeInteger(total)) throw Object.assign(new Error('Calculated reserve total is too large'),{status:400});
+  const ref=db().collection('chits').doc(chitId);
+  const ledgerRef=ref.collection('financialLedger').doc();
+  await db().runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    if(!snap.exists) throw Object.assign(new Error('Chit not found'),{status:404});
+    const oldReserve=Number(snap.data().reserveBalance||0);
+    const oldInterest=Number(snap.data().interestEarned||0);
+    const newReserve=oldReserve+total;
+    const newInterest=oldInterest+input.interestAmount;
+    if(!Number.isSafeInteger(newReserve)||!Number.isSafeInteger(newInterest)) throw Object.assign(new Error('Reserve balance would exceed the safe money limit'),{status:400});
+    tx.update(ref,{reserveBalance:newReserve,interestEarned:newInterest,reserveMemberCount:input.memberCount,reserveAmountPerMember:input.amountPerMember,updatedAt:ts()});
+    tx.create(ledgerRef,{field:'reserveEntry',memberCount:input.memberCount,amountPerMember:input.amountPerMember,principal,interestAmount:input.interestAmount,entryTotal:total,total:newReserve,previousReserve:oldReserve,newReserve,previousInterest:oldInterest,newInterest,reason:input.reason,createdBy:req.auth.uid,createdAt:ts()});
+    tx.set(ref.collection('auditLogs').doc(),{action:'reserve_entry_saved',memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,previousReserve:oldReserve,newReserve,actorUid:req.auth.uid,createdAt:ts()});
+  });
+  const chitAfter=await ref.get();
+  res.json({ok:true,memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,total:Number(chitAfter.data().reserveBalance||0)});
+}));
+
 router.get('/admin/chits/:chitId/overview', authenticate, requireAdmin, asyncRoute(async(req,res)=>{
   const chitId = idSchema.parse(req.params.chitId), ref = db().collection('chits').doc(chitId), snap = await ref.get();
   if (!snap.exists) return res.status(404).json({ error: 'Chit not found' });
@@ -694,7 +723,7 @@ router.get('/admin/chits/:chitId/overview', authenticate, requireAdmin, asyncRou
     const paidMonths = monthRows.filter(x=>x.status==='paid').length;
     const next = monthRows.find(x=>x.status!=='paid');
     return { uid:m.id, ...(u.exists?clean(u.data()):clean(m.data())), paidAmount, dueTotal, pendingAmount,
-      paidMonths, remainingMonths:monthRows.length-paidMonths, nextDue:next?.balance || 0,
+      paidMonths, remainingMonths:monthRows.length-paidMonths, nextDue:next?.balance || 0, memberNo:Number(m.data().memberNo || 0), mode:monthRows.filter(x=>x.mode).at(-1)?.mode || null, installmentLedger:monthRows,
       nextMonth:next?.month || null, installmentLedger:monthRows };
   }));
   const paidTransactions = transactions.docs.filter(d=>d.data().status==='paid');
