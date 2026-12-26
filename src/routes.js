@@ -651,6 +651,28 @@ router.post('/admin/chits/:chitId/members/:uid/payments', authenticate, requireA
   res.status(result.duplicate ? 200 : 201).json({ ok: true, payment: result });
 }));
 
+router.post('/admin/chits/:chitId/members/:uid/collections', authenticate, requireAdmin, asyncRoute(async(req,res)=>{
+  const chitId=idSchema.parse(req.params.chitId), uid=idSchema.parse(req.params.uid);
+  const input=z.object({amount:moneySchema,mode:z.enum(['cash','upi']),notes:z.string().trim().max(500).optional(),idempotencyKey:z.string().trim().min(8).max(120)}).parse(req.body);
+  const chitRef=db().collection('chits').doc(chitId), memberRef=chitRef.collection('members').doc(uid);
+  const userRef=db().collection('users').doc(uid), eventRef=chitRef.collection('collectionEvents').doc(input.idempotencyKey);
+  const txnRef=db().collection('transactions').doc(`${chitId}_collection_${input.idempotencyKey}`);
+  const result=await db().runTransaction(async tx=>{
+    const [chitSnap,memberSnap,userSnap,eventSnap]=await Promise.all([tx.get(chitRef),tx.get(memberRef),tx.get(userRef),tx.get(eventRef)]);
+    if(!chitSnap.exists||!memberSnap.exists) throw Object.assign(new Error('Chit member not found'),{status:404});
+    if(eventSnap.exists) return {...eventSnap.data(),duplicate:true};
+    const oldPaid=Number(memberSnap.data().collectionPaidAmount||0), newPaid=oldPaid+input.amount;
+    if(!Number.isSafeInteger(newPaid)) throw Object.assign(new Error('Collection total exceeds safe money limit'),{status:400});
+    const event={eventId:input.idempotencyKey,chitId,uid,amount:input.amount,mode:input.mode,notes:input.notes||null,memberName:userSnap.exists?(userSnap.data().name||userSnap.data().username||'Member'):'Member',recordedBy:req.auth.uid,createdAt:ts()};
+    tx.create(eventRef,event);
+    tx.set(memberRef,{collectionPaidAmount:newPaid,collectionLastMode:input.mode,collectionUpdatedAt:ts()},{merge:true});
+    tx.create(txnRef,{...event,status:'paid',provider:input.mode,currency:'INR',type:'member_collection'});
+    tx.set(chitRef.collection('auditLogs').doc(),{action:'member_collection_recorded',uid,amount:input.amount,mode:input.mode,eventId:input.idempotencyKey,actorUid:req.auth.uid,createdAt:ts()});
+    return {...event,paidTotal:newPaid,duplicate:false};
+  });
+  res.status(result.duplicate?200:201).json({ok:true,collection:result});
+}));
+
 router.post('/admin/chits/:chitId/financial-adjustments', authenticate, requireAdmin, asyncRoute(async (req,res)=>{
   const chitId=idSchema.parse(req.params.chitId);
   const input=z.object({field:z.enum(['reserveBalance','interestEarned']),amount:z.number().min(-1000000000).max(1000000000),operation:z.enum(['set','add']),reason:z.string().trim().min(3).max(500)}).parse(req.body);
@@ -675,7 +697,9 @@ router.post('/admin/chits/:chitId/reserve-entry', authenticate, requireAdmin, as
     memberCount:z.number().int().min(0).max(100000),
     amountPerMember:z.number().int().min(0).max(1000000000),
     interestAmount:z.number().int().min(0).max(1000000000),
-    reason:z.string().trim().min(3).max(500)
+    reason:z.string().trim().min(3).max(500),
+    supporterName:z.string().trim().max(120).optional(),
+    memberUid:z.string().trim().max(128).nullable().optional()
   }).parse(req.body);
   const principal=input.memberCount*input.amountPerMember;
   const total=principal+input.interestAmount;
@@ -691,8 +715,8 @@ router.post('/admin/chits/:chitId/reserve-entry', authenticate, requireAdmin, as
     const newInterest=oldInterest+input.interestAmount;
     if(!Number.isSafeInteger(newReserve)||!Number.isSafeInteger(newInterest)) throw Object.assign(new Error('Reserve balance would exceed the safe money limit'),{status:400});
     tx.update(ref,{reserveBalance:newReserve,interestEarned:newInterest,reserveMemberCount:input.memberCount,reserveAmountPerMember:input.amountPerMember,updatedAt:ts()});
-    tx.create(ledgerRef,{field:'reserveEntry',memberCount:input.memberCount,amountPerMember:input.amountPerMember,principal,interestAmount:input.interestAmount,entryTotal:total,total:newReserve,previousReserve:oldReserve,newReserve,previousInterest:oldInterest,newInterest,reason:input.reason,createdBy:req.auth.uid,createdAt:ts()});
-    tx.set(ref.collection('auditLogs').doc(),{action:'reserve_entry_saved',memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,previousReserve:oldReserve,newReserve,actorUid:req.auth.uid,createdAt:ts()});
+    tx.create(ledgerRef,{field:'reserveEntry',memberCount:input.memberCount,amountPerMember:input.amountPerMember,principal,interestAmount:input.interestAmount,entryTotal:total,total:newReserve,previousReserve:oldReserve,newReserve,previousInterest:oldInterest,newInterest,supporterName:input.supporterName||null,memberUid:input.memberUid||null,reason:input.reason,createdBy:req.auth.uid,createdAt:ts()});
+    tx.set(ref.collection('auditLogs').doc(),{action:'reserve_entry_saved',memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,supporterName:input.supporterName||null,memberUid:input.memberUid||null,previousReserve:oldReserve,newReserve,actorUid:req.auth.uid,createdAt:ts()});
   });
   const chitAfter=await ref.get();
   res.json({ok:true,memberCount:input.memberCount,principal,interestAmount:input.interestAmount,entryTotal:total,total:Number(chitAfter.data().reserveBalance||0)});
@@ -722,7 +746,7 @@ router.get('/admin/chits/:chitId/overview', authenticate, requireAdmin, asyncRou
     const pendingAmount = monthRows.reduce((a,x)=>a+x.balance,0);
     const paidMonths = monthRows.filter(x=>x.status==='paid').length;
     const next = monthRows.find(x=>x.status!=='paid');
-    return { uid:m.id, ...(u.exists?clean(u.data()):clean(m.data())), paidAmount, dueTotal, pendingAmount,
+    return { uid:m.id, ...(u.exists?clean(u.data()):clean(m.data())), paidAmount:Math.max(paidAmount,Number(m.data().collectionPaidAmount||0)), collectionPaidAmount:Number(m.data().collectionPaidAmount||0), seatAmount:Number(snap.data().monthlyInstallment||snap.data().amount||0), dueTotal, pendingAmount,
       paidMonths, remainingMonths:monthRows.length-paidMonths, nextDue:next?.balance || 0, memberNo:Number(m.data().memberNo || 0), mode:monthRows.filter(x=>x.mode).at(-1)?.mode || null, installmentLedger:monthRows,
       nextMonth:next?.month || null, installmentLedger:monthRows };
   }));
