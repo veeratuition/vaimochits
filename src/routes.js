@@ -210,6 +210,7 @@ router.post('/admin/chits/:chitId/manual-auction', authenticate, requireAdmin, a
   const input = z.object({
     winnerName: z.string().trim().min(2).max(120),
     auctionAmount: z.number().int().min(0).max(1000000000),
+    totalAmount: z.number().int().min(0).max(1000000000).optional(),
     netAmount: z.number().int().min(0).max(1000000000),
     seatNumber: z.number().int().min(1).max(1000)
   }).parse(req.body);
@@ -218,10 +219,10 @@ router.post('/admin/chits/:chitId/manual-auction', authenticate, requireAdmin, a
   const result = await db().runTransaction(async tx => {
     const chitSnap = await tx.get(chitRef);
     if (!chitSnap.exists) throw Object.assign(new Error('Chit not found'), { status: 404 });
-    const total = Number(chitSnap.data().amount || 0);
-    if (input.auctionAmount > total) throw Object.assign(new Error('Auction amount cannot exceed total chit amount'), { status: 400 });
+    const total = Number(input.totalAmount ?? chitSnap.data().amount ?? 0);
+    if (input.auctionAmount > total) throw Object.assign(new Error('Auction amount cannot exceed this seat total'), { status: 400 });
     const net = total - input.auctionAmount;
-    if (input.netAmount !== net) throw Object.assign(new Error('Net amount does not match total minus auction amount'), { status: 400 });
+    if (input.netAmount !== net) throw Object.assign(new Error('Net amount does not match seat total minus auction amount'), { status: 400 });
     const record = { ...input, totalAmount: total, netAmount: net, createdBy: req.auth.uid, createdAt: ts() };
     tx.create(recordRef, record);
     tx.update(chitRef, { latestAuctionWinner: input.winnerName, latestAuctionAmount: input.auctionAmount, latestAuctionNetAmount: net, latestAuctionSeat: input.seatNumber, latestAuctionAt: ts(), updatedAt: ts() });
