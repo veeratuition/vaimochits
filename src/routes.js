@@ -104,7 +104,7 @@ router.post('/admin/chits/:chitId/status', authenticate, requireAdmin, asyncRout
 }));
 
 router.post('/admin/customers', authenticate, requireAdmin, asyncRoute(async (req, res) => {
-  const input = z.object({ chitId: idSchema, name: z.string().trim().min(2).max(100), fatherName: z.string().trim().min(2).max(100), phoneNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), whatsappNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), address: z.string().trim().min(5).max(500), totalAmount: z.number().int().nonnegative().max(1000000000).optional(), chitAmount: z.number().int().nonnegative().max(1000000000).optional(), username: usernameSchema, password: passwordSchema }).parse(req.body);
+  const input = z.object({ chitId: idSchema, name: z.string().trim().min(2).max(100), fatherName: z.string().trim().min(2).max(100), phoneNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), whatsappNumber: z.string().trim().regex(/^\+?[0-9]{10,15}$/), address: z.string().trim().min(5).max(500), totalAmount: z.number().int().nonnegative().max(1000000000).optional(), chitAmount: z.number().int().nonnegative().max(1000000000).optional(), seatNumber: z.number().int().min(1).max(1000).optional(), username: usernameSchema, password: passwordSchema }).parse(req.body);
   const chitRef = db().collection('chits').doc(input.chitId);
   const chitSnap = await chitRef.get();
   if (!chitSnap.exists || ['completed', 'cancelled'].includes(chitSnap.data().status)) return res.status(404).json({ error: 'Chit not found or not accepting members' });
@@ -122,8 +122,8 @@ router.post('/admin/customers', authenticate, requireAdmin, asyncRoute(async (re
       if (!currentChit.exists || ['completed', 'cancelled'].includes(currentChit.data().status)) throw Object.assign(new Error('Chit is not accepting members'), { status: 409 });
       const current = currentChit.data();
       if (Number(current.memberCount || 0) >= Number(current.memberLimit || 100000)) throw Object.assign(new Error('This chit has reached its member limit'), { status: 409 });
-      tx.create(userRef, { uid: created.uid, role: 'customer', status: 'active', name: input.name, fatherName: input.fatherName, phoneNumber: input.phoneNumber, whatsappNumber: input.whatsappNumber, address: input.address, totalAmount: input.totalAmount ?? null, chitAmount: input.chitAmount ?? null, username: input.username.toLowerCase(), chitIds: [input.chitId], createdAt: ts(), createdBy: req.auth.uid });
-      tx.create(memberRef, { uid: created.uid, memberNo: Number(current.memberCount || 0) + 1, name: input.name, totalAmount: input.totalAmount ?? null, chitAmount: input.chitAmount ?? null, username: input.username.toLowerCase(), status: 'active', joinedAt: ts() });
+      tx.create(userRef, { uid: created.uid, role: 'customer', status: 'active', name: input.name, fatherName: input.fatherName, phoneNumber: input.phoneNumber, whatsappNumber: input.whatsappNumber, address: input.address, totalAmount: input.totalAmount ?? null, chitAmount: input.chitAmount ?? null, seatNumber: input.seatNumber ?? (Number(current.memberCount || 0) + 1), username: input.username.toLowerCase(), chitIds: [input.chitId], createdAt: ts(), createdBy: req.auth.uid });
+      tx.create(memberRef, { uid: created.uid, memberNo: Number(current.memberCount || 0) + 1, name: input.name, totalAmount: input.totalAmount ?? null, chitAmount: input.chitAmount ?? null, seatNumber: input.seatNumber ?? (Number(current.memberCount || 0) + 1), username: input.username.toLowerCase(), status: 'active', joinedAt: ts() });
       tx.update(chitRef, { memberUids: admin.firestore.FieldValue.arrayUnion(created.uid), memberCount: Number(current.memberCount || 0) + 1, updatedAt: ts() });
     });
     res.status(201).json({ ok: true, customer: { uid: created.uid, name: input.name, username: input.username.toLowerCase(), chitId: input.chitId } });
@@ -172,7 +172,7 @@ router.post('/admin/chits/:chitId/manual-auction', authenticate, requireAdmin, a
     winnerName: z.string().trim().min(2).max(120),
     auctionAmount: z.number().int().min(0).max(1000000000),
     netAmount: z.number().int().min(0).max(1000000000),
-    seatNumber: z.number().int().min(1).max(40)
+    seatNumber: z.number().int().min(1).max(1000)
   }).parse(req.body);
   const chitRef = db().collection('chits').doc(idSchema.parse(req.params.chitId));
   const recordRef = chitRef.collection('manualAuctions').doc();
